@@ -1,0 +1,60 @@
+name: Security Hub Scan
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      issues: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AUDIT_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Fetch Security Hub findings
+        id: findings
+        run: |
+          aws securityhub get-findings \
+            --filters '{
+              "SeverityLabel":[
+                {"Value":"CRITICAL","Comparison":"EQUALS"},
+                {"Value":"HIGH","Comparison":"EQUALS"}
+              ],
+              "WorkflowStatus":[
+                {"Value":"NEW","Comparison":"EQUALS"}
+              ]
+            }' \
+            --query 'Findings[].{Title:Title,Sev:Severity.Label,Id:Id}' \
+            --output json > findings.json
+
+          echo "count=$(jq length findings.json)" >> $GITHUB_OUTPUT
+
+      - name: Open GitHub Issue if findings exist
+        if: steps.findings.outputs.count != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const data = JSON.parse(fs.readFileSync('findings.json'));
+
+            const rows = data.map(f =>
+              `| ${f.Sev} | ${f.Title} | ${f.Id} |`
+            ).join('\n');
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Security Hub: ${data.length} open findings`,
+              body: `| Severity | Title | ID |\n|---|---|---|\n${rows}`,
+              labels: ['security', 'automated']
+            });
